@@ -1,6 +1,9 @@
+from pathlib import Path
+
 import streamlit as st
 
 from src.router.intent_router import IntentRouter
+from src.inference.token_usage import count_turn_tokens
 
 
 # =========================================================
@@ -20,44 +23,8 @@ st.set_page_config(
 # =========================================================
 
 st.markdown(
-    """
-<style>
-.block-container {
-    max-width: 1600px;
-    padding-top: 2rem;
-    padding-bottom: 2rem;
-}
-
-[data-testid="stChatMessage"] {
-    border-radius: 12px;
-    padding: 0.4rem 0.8rem;
-    margin-bottom: 0.6rem;
-}
-
-[data-testid="stMetric"] {
-    border: 1px solid rgba(128, 128, 128, 0.22);
-    border-radius: 10px;
-    padding: 12px 14px;
-}
-
-div[data-testid="stProgress"] {
-    margin-bottom: 0.2rem;
-}
-
-.analysis-label {
-    font-size: 0.8rem;
-    opacity: 0.6;
-    margin-bottom: 0.2rem;
-}
-
-.analysis-value {
-    font-size: 1.15rem;
-    font-weight: 600;
-    margin-bottom: 0.8rem;
-}
-</style>
-    """,
-    unsafe_allow_html=True
+    "<style>" + (Path(__file__).parent / "assets" / "dashboard.css").read_text(encoding="utf-8") + "</style>",
+    unsafe_allow_html=True,
 )
 
 
@@ -93,14 +60,27 @@ if "analysis_result" not in st.session_state:
 # Header
 # =========================================================
 
-title_col, clear_col = st.columns([8, 1])
-
+st.markdown(
+    """<div class="hero">
+    <div class="eyebrow"><i class="live-dot"></i>INTELLIGENCE AT YOUR SERVICE</div>
+    <h1>每一句咨询，<span>都被读懂。</span></h1>
+    <p>电商智能客服工作台 · 从自然语言到精准意图，让服务先懂你一步。</p>
+    <div class="hero-tags"><span>✦ 语义理解</span><span>◈ 细粒度识别</span><span>↗ 智能业务路由</span></div>
+    </div>""",
+    unsafe_allow_html=True,
+)
+turn_count = sum(message["role"] == "user" for message in st.session_state.messages)
+st.markdown(
+    f"""<div class="stat-strip">
+    <div class="stat"><strong>{router.classifier.num_classes}<span style="color:#237b99;font-size:13px"> INTENTS</span></strong><small>细粒度意图覆盖</small></div>
+    <div class="stat"><strong>{len(router.DOMAIN_NAMES):02d}<span style="color:#7952b8;font-size:13px"> DOMAINS</span></strong><small>电商业务领域</small></div>
+    <div class="stat"><strong>{turn_count:02d}<span style="color:#237b99;font-size:13px"> MESSAGES</span></strong><small>本次已分析咨询</small></div>
+    </div>""",
+    unsafe_allow_html=True,
+)
+title_col, clear_col = st.columns([6, 1])
 with title_col:
-    st.title("🤖 电商智能客服")
-
-    st.caption(
-        "基于 Label Semantic MacBERT 的中文电商客服细粒度意图识别系统"
-    )
+    st.caption("WORKSPACE / 智能服务空间")
 
 with clear_col:
     st.write("")
@@ -124,10 +104,7 @@ with clear_col:
 st.divider()
 
 
-# =========================================================
-# Main Layout
-# =========================================================
-
+# 先预留对话和分析面板的位置，让参数区显示在两个面板下方。
 chat_col, analysis_col = st.columns(
     [1.7, 1],
     gap="large"
@@ -135,27 +112,105 @@ chat_col, analysis_col = st.columns(
 
 
 # =========================================================
+# Prediction Controls
+# =========================================================
+
+with st.expander("⚙  模型控制台 · 预测参数", expanded=False):
+    temperature_col, top_k_col = st.columns(2)
+
+    with temperature_col:
+        temperature = st.number_input(
+            "温度（Temperature）",
+            min_value=0.01,
+            value=float(router.classifier.temperature),
+            step=0.05,
+            format="%.4f",
+            key="prediction_temperature",
+            help="默认使用模型校准温度。温度越低，概率越集中；越高，概率越平缓。",
+        )
+
+    with top_k_col:
+        top_k = st.slider(
+            "候选意图数量（Top-K）",
+            min_value=1,
+            max_value=router.classifier.num_classes,
+            value=min(5, router.classifier.num_classes),
+            key="prediction_top_k",
+            help="控制展示的候选数量；即使只展示 1 个，系统仍使用前两名计算 Margin。",
+        )
+
+    st.caption(
+        "调整参数后，右侧会重新分析最近一条消息，历史对话保持原样。"
+        "温度影响置信度和系统决策，不改变意图排名；Top-K 只控制候选展示数量。"
+    )
+
+prediction_settings = (temperature, top_k)
+if (
+    st.session_state.analysis_result is not None
+    and st.session_state.get("analysis_settings") != prediction_settings
+):
+    with st.spinner("正在按新参数分析…"):
+        st.session_state.analysis_result = router.route(
+            st.session_state.analysis_result["text"],
+            top_k=top_k,
+            temperature=temperature,
+        )
+    st.session_state.analysis_settings = prediction_settings
+
+
+# =========================================================
+# Main Layout
+# =========================================================
+
+# =========================================================
 # LEFT：Chat
 # =========================================================
 
 with chat_col:
 
-    st.subheader("客服对话")
+    st.markdown('<div class="panel-title"><span>◈ 客服对话</span><small>CONVERSATION</small></div>', unsafe_allow_html=True)
+    sample_prompt = None
+    sample_columns = st.columns(3)
+    for column, label, example in zip(
+        sample_columns,
+        ["📦 查物流", "↩ 申请退款", "✦ 问优惠"],
+        ["我的快递怎么还没有到？", "这个商品我想申请退款", "现在下单有什么优惠活动吗？"],
+    ):
+        if column.button(label, use_container_width=True):
+            sample_prompt = example
 
     chat_container = st.container(
-        height=610
+        height=610,
+        border=True,
     )
 
     with chat_container:
 
-        for message in st.session_state.messages:
+        with st.container(height=500, border=False):
 
-            with st.chat_message(
-                message["role"]
-            ):
-                st.markdown(
-                    message["content"]
-                )
+            for message in st.session_state.messages:
+
+                with st.chat_message(
+                    message["role"]
+                ):
+                    st.markdown(
+                        message["content"]
+                    )
+                    usage = message.get("token_usage")
+                    if usage is not None:
+                        st.caption(
+                            f"本轮 Token · 提问 {usage['prompt_tokens']} · "
+                            f"回复 {usage['response_tokens']} · 合计 {usage['total_tokens']}"
+                        )
+                        st.caption(
+                            f"模型实际输入 {usage['model_input_tokens']} Token（含特殊标记，不含填充）"
+                            + (f" · 提问已截断 {usage['truncated_tokens']} Token" if usage['truncated_tokens'] else "")
+                        )
+
+        prompt = st.chat_input(
+            "请输入买家咨询内容，例如：我的快递怎么还没有到"
+        )
+    st.caption("Token 按 MacBERT 分词器统计；提问与模板回复不含特殊标记，合计为文本长度统计，并非 API 计费量。")
 
 
 # =========================================================
@@ -164,7 +219,8 @@ with chat_col:
 
 with analysis_col:
 
-    st.subheader("模型实时分析")
+    st.markdown('<div class="panel-title"><span>✦ 意图洞察</span><small>INTENT INTELLIGENCE</small></div>', unsafe_allow_html=True)
+    st.caption("语义识别 → 置信度评估 → 业务路由")
 
     result = st.session_state.analysis_result
 
@@ -181,36 +237,15 @@ with analysis_col:
 
         if result is None:
 
-            st.info(
-                "发送一条买家消息后，这里会实时显示模型分析结果。"
-            )
-
-            st.markdown("### 当前模型")
-
-            st.write(
-                "Label Semantic MacBERT"
-            )
-
-            st.markdown("### 模型能力")
-
-            st.write(
-                "118 类中文电商细粒度意图识别"
-            )
-
-            col1, col2 = st.columns(2)
-
-            col1.metric(
-                "Test Accuracy",
-                "82.05%"
-            )
-
-            col2.metric(
-                "Test Macro-F1",
-                "76.45%"
-            )
-
-            st.caption(
-                "Independent Test · 2000 samples"
+            st.markdown(
+                """<div class="scan-empty">
+                <div class="scanner"><span>AI</span></div>
+                <div class="eyebrow">READY TO UNDERSTAND</div>
+                <h3>等待你的第一条咨询</h3>
+                <p>输入买家消息，或点击左侧的快捷示例。<br>在这里，看到一句话背后的业务意图。</p>
+                <div class="engine"><small>POWERED BY</small><br>Label Semantic MacBERT<br>语义理解 · 置信度评估 · 候选意图排序</div>
+                </div>""",
+                unsafe_allow_html=True,
             )
 
         # =================================================
@@ -218,6 +253,8 @@ with analysis_col:
         # =================================================
 
         else:
+
+            st.caption(f"本次分析：Temperature = {temperature:.4f} · Top-K = {top_k}")
 
             # ---------------------------------------------
             # Intent
@@ -357,17 +394,10 @@ with analysis_col:
 
 
 # =========================================================
-# Input
-# =========================================================
-
-prompt = st.chat_input(
-    "请输入买家咨询内容，例如：我的快递怎么还没有到"
-)
-
-
-# =========================================================
 # Prediction
 # =========================================================
+
+prompt = prompt or sample_prompt
 
 if prompt:
 
@@ -382,10 +412,12 @@ if prompt:
     # Model
     result = router.route(
         prompt,
-        top_k=5
+        top_k=top_k,
+        temperature=temperature,
     )
 
     st.session_state.analysis_result = result
+    st.session_state.analysis_settings = prediction_settings
 
     status = result["status"]
 
@@ -419,11 +451,18 @@ if prompt:
         )
 
     # Assistant
+    token_usage = count_turn_tokens(
+        router.classifier.tokenizer, prompt, response, router.classifier.max_length
+    )
     st.session_state.messages.append(
         {
             "role": "assistant",
-            "content": response
+            "content": response,
+            "token_usage": token_usage,
         }
     )
 
     st.rerun()
+
+
+st.markdown('<div class="footer">SEMANTIC INTELLIGENCE · 电商智能客服工作台</div>', unsafe_allow_html=True)
