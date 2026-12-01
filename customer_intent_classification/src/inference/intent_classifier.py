@@ -1,4 +1,5 @@
 import os
+import math
 
 import pandas as pd
 import torch
@@ -310,8 +311,16 @@ class IntentClassifier:
     def predict(
             self,
             text,
-            top_k=3
+            top_k=3,
+            temperature=None
     ):
+
+        temperature = self.temperature if temperature is None else float(temperature)
+        if not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError("Temperature 必须是大于 0 的有限数值")
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+            raise ValueError("top_k 必须是正整数")
+        requested_top_k = min(top_k, self.num_classes)
 
         if text is None:
 
@@ -359,7 +368,7 @@ class IntentClassifier:
 
             calibrated_logits = (
                 logits
-                / self.temperature
+                / temperature
             )
 
             probabilities = (
@@ -509,7 +518,7 @@ class IntentClassifier:
                 status,
 
             "top_k":
-                top_results
+                top_results[:requested_top_k]
         }
 
     # =====================================================

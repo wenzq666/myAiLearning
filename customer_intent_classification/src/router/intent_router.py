@@ -383,13 +383,15 @@ class IntentRouter:
     def route(
             self,
             text,
-            top_k=3
+            top_k=3,
+            temperature=None
     ):
 
         prediction = (
             self.classifier.predict(
                 text=text,
-                top_k=top_k
+                top_k=top_k,
+                temperature=temperature
             )
         )
 

@@ -13,6 +13,7 @@ venv/
 .venv/
 env/
 ENV/
+.env
 
 # 模型和数据大文件（按需）
 *.pkl
