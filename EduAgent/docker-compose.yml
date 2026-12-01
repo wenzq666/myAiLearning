@@ -1,0 +1,333 @@
+# docker-compose.yml — Agent 本地开发环境（精简版 + Langfuse v4 可观测性）
+# 启动：docker compose --env-file .env up -d
+# Langfuse UI：http://localhost:3000（首次启动自动建好组织/项目/账号，见 .env 的 LANGFUSE_INIT_*）
+name: agent
+
+# ── Langfuse web / worker 共用的环境变量（YAML 锚点，下面用 <<: *langfuse-env 复用，避免写两遍）──
+x-langfuse-env: &langfuse-env
+  # 浏览器访问 Langfuse 的地址；用 IP 访问就改成 http://192.168.88.100:3000
+  NEXTAUTH_URL: ${LANGFUSE_NEXTAUTH_URL:-http://localhost:3000}
+  # 复用本文件里的 postgres 容器，但用独立的 langfuse 库（不与应用表混在一起，迁移互不影响）
+  DATABASE_URL: postgresql://${DB_USER}:${DB_PASSWORD}@postgres:5432/${LANGFUSE_DB_NAME:-langfuse}
+  SALT: ${LANGFUSE_SALT}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY}
+  TELEMETRY_ENABLED: "false"
+  # ClickHouse：Langfuse v3 起 trace / observation 都必须落这里
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  # Redis：事件写入队列（BullMQ）
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: ${REDIS_AUTH}
+  # S3：直接复用本文件里的 MinIO（桶 langfuse 由 minio-init 自动创建）
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-minioadmin}
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: "events/"
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-minioadmin}
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: "media/"
+
+services:
+
+  # ── PostgreSQL 主数据库（对外 5433，本机 5432 已占用）──
+  postgres:
+    image: postgres:15-alpine
+    container_name: agent_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-agent}
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      PGTZ: Asia/Shanghai
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # 容器首次启动时自动执行建表脚本（见 3.2 节）
+      # - ./scripts/agent_init_db.sql:/docker-entrypoint-initdb.d/01_init_db.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME:-eduagent}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── etcd（Milvus 元数据存储，仅内部使用，不对外暴露端口）──
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.14
+    container_name: agent_etcd
+    restart: unless-stopped
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+    command: >
+      etcd
+      --advertise-client-urls=http://127.0.0.1:2379
+      --listen-client-urls=http://0.0.0.0:2379
+      --data-dir=/etcd
+    volumes:
+      - etcd_data:/etcd
+
+  # ── MinIO（Milvus 向量文件 + Langfuse 事件/媒体文件存储）──
+  minio:
+    image: bigbeartechworld/big-bear-minio:RELEASE.2025-10-15T17-29-55Z
+    container_name: agent_minio
+    restart: unless-stopped
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+    volumes:
+      - minio_data:/data
+    ports:
+      # 对外 9090：Langfuse 生成的是「浏览器可访问」的预签名地址，所以 MinIO 必须能从宿主机访问
+      - "9090:9000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ── Milvus 向量数据库（对外 19531，本机 19530 已占用）──
+  milvus:
+    image: milvusdb/milvus:v2.4.0
+    container_name: agent_milvus
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: etcd:2379                 # 连内部 etcd
+      MINIO_ADDRESS: minio:9000                 # 连内部 MinIO
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+    volumes:
+      - milvus_data:/var/lib/milvus
+    ports:
+      - "19530:19530"
+    depends_on:
+      etcd:
+        condition: service_started
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+  # ── Attu（Milvus 可视化管理界面，对外 30000）──
+  attu:
+    image: zilliz/attu:v2.4.12
+    container_name: agent_attu
+    restart: unless-stopped
+    environment:
+      # Attu 在 Docker 内部访问 Milvus，必须使用服务名 milvus:19530，不能写 localhost:19531
+      MILVUS_URL: milvus:19530
+      SERVER_PORT: "3000"
+      TZ: Asia/Shanghai
+    ports:
+      # 不写 127.0.0.1，默认绑定 0.0.0.0，外部可通过 http://192.168.88.100:30000 访问
+      - "30000:3000"
+    depends_on:
+      milvus:
+        condition: service_healthy
+
+  # ══════════════════════════════════════════════════════════════════
+  # Langfuse v4（LLM 调用链追踪）：ClickHouse + Redis + web + worker
+  # 复用上面的 postgres / minio，只新增两个轻量中间件
+  # 首次 up 约需 2~3 分钟（web 容器打印 Ready 后即可访问）
+  # ══════════════════════════════════════════════════════════════════
+
+  # ── 一次性任务①：在现有 PostgreSQL 里建 langfuse 库（幂等，重复执行无副作用）──
+  langfuse-db-init:
+    image: postgres:15-alpine
+    container_name: agent_langfuse_db_init
+    restart: "no"
+    environment:
+      PGPASSWORD: ${DB_PASSWORD}
+      PGHOST: postgres
+      PGUSER: ${DB_USER}
+      PGDATABASE: ${DB_NAME:-agent}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint:
+      - sh
+      - -c
+      - |
+        set -e
+        until pg_isready -q; do sleep 1; done
+        psql -tAc "SELECT 1 FROM pg_database WHERE datname = '${LANGFUSE_DB_NAME:-langfuse}'" | grep -q 1 \
+          || psql -c "CREATE DATABASE ${LANGFUSE_DB_NAME:-langfuse}"
+        echo "langfuse database ready"
+
+  # ── 一次性任务②：在现有 MinIO 里建 langfuse 桶（幂等）──
+  # Langfuse 不会自己建桶；桶不存在时 ingestion 一律 500（客户端报 "Failed to export spans batch 500"）
+  # 这里直接复用 langfuse 镜像自带的 node + @aws-sdk/client-s3 来建桶，
+  # 好处是不用额外拉 minio/mc（本机 Docker Hub 被限流时 mc 拉不下来）。
+  # 纯手工建桶：scripts/create-langfuse-bucket.ps1（或在 MinIO 控制台点一下）
+  minio-init:
+    image: docker.langfuse.com/langfuse/langfuse:4
+    container_name: agent_minio_init
+    restart: "no"
+    working_dir: /app
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: langfuse
+      S3_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
+    entrypoint:
+      - node
+      - -e
+      - |
+        const { S3Client, HeadBucketCommand, CreateBucketCommand } = require('@aws-sdk/client-s3');
+        const s3 = new S3Client({
+          endpoint: process.env.S3_ENDPOINT,
+          region: 'us-east-1',
+          forcePathStyle: true,
+          credentials: {
+            accessKeyId: process.env.S3_ACCESS_KEY,
+            secretAccessKey: process.env.S3_SECRET_KEY,
+          },
+        });
+        const Bucket = process.env.S3_BUCKET;
+        (async () => {
+          try {
+            await s3.send(new HeadBucketCommand({ Bucket }));
+            console.log('bucket already exists:', Bucket);
+            return;
+          } catch (e) {
+            console.log('bucket missing, creating:', Bucket);
+          }
+          try {
+            await s3.send(new CreateBucketCommand({ Bucket }));
+            console.log('bucket created:', Bucket);
+          } catch (e) {
+            if (e.name === 'BucketAlreadyOwnedByYou' || e.name === 'BucketAlreadyExists') {
+              console.log('bucket already exists:', Bucket);
+            } else {
+              throw e;
+            }
+          }
+        })().catch((e) => {
+          console.error('minio-init failed:', e.name, e.message);
+          process.exit(1);
+        });
+
+  # ── ClickHouse（Langfuse 的 trace / observation 存储，仅内部使用）──
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.12
+    container_name: agent_clickhouse
+    restart: unless-stopped
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      # 必须是 UTC！Langfuse 写的是「UTC 墙上时间」字符串，ClickHouse 按服务端时区解析；
+      # 设成 Asia/Shanghai 会让所有事件时间戳整体偏早 8 小时，
+      # 详情页按 start_time >= trace.timestamp 过滤时查不到 → 页面一直卡在骨架屏
+      TZ: UTC
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # ── Redis（Langfuse 事件队列，仅内部使用）──
+  redis:
+    image: redis:7
+    container_name: agent_redis
+    restart: unless-stopped
+    command: ["--requirepass", "${REDIS_AUTH}", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_AUTH} ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Langfuse Web（UI + 采集 API，对外 3000）──
+  langfuse-web:
+    image: docker.langfuse.com/langfuse/langfuse:4
+    container_name: agent_langfuse_web
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      langfuse-db-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    ports:
+      - "${LANGFUSE_PORT:-3000}:3000"
+    environment:
+      <<: *langfuse-env
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
+      # 浏览器看 trace 里的图片/音频走宿主机地址；容器内部上传仍走 minio:9000
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: ${LANGFUSE_MINIO_PUBLIC_URL:-http://localhost:9090}
+      LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT: http://minio:9000
+      # 首次启动自动创建组织 / 项目 / 账号 / API Key（只在空库时生效，值不要加引号）
+      LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-eduagent}
+      LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-EduAgent}
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-eduagent}
+      LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-EduAgent}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-admin@eduagent.local}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-admin}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-EduAgent2026}
+
+  # ── Langfuse Worker（异步消费事件、写 ClickHouse / S3，不对外暴露端口）──
+  langfuse-worker:
+    image: docker.langfuse.com/langfuse/langfuse-worker:4
+    container_name: agent_langfuse_worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      langfuse-db-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *langfuse-env
+
+# ── 数据卷（持久化，重启容器数据不丢失）──
+volumes:
+  postgres_data:
+  etcd_data:
+  minio_data:
+  milvus_data:
+  clickhouse_data:
+  clickhouse_logs:
+  redis_data:
