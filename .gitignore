@@ -14,6 +14,8 @@ venv/
 env/
 ENV/
 .env
+*.local
+.env.local
 
 # 模型和数据大文件（按需）
 *.pkl
@@ -66,3 +68,4 @@ Thumbs.db
 # Model
 # ==============================
 bert-base-chinese/
+models/
